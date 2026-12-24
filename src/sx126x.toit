@@ -67,9 +67,12 @@ class Sx1262 implements radio.Radio:
   busy_/gpio.Pin? := null
   reset_/gpio.Pin? := null
   dio1_/gpio.Pin? := null
+  tcxo-voltage_/int
+  dio2-rf-switch_/bool
   mutex_/monitor.Mutex ::= monitor.Mutex
   configuration_/radio.Configuration := radio.Configuration
   calibrated-band_/int := -1
+  asleep_/bool := false
   closed_/bool := false
 
   /**
@@ -88,6 +91,8 @@ class Sx1262 implements radio.Radio:
       --tcxo-voltage/int=0
       --dio2-rf-switch/bool=false:
     device_ = device
+    tcxo-voltage_ = tcxo-voltage
+    dio2-rf-switch_ = dio2-rf-switch
     succeeded := false
     try:
       busy_ = gpio.Pin busy
@@ -101,18 +106,7 @@ class Sx1262 implements radio.Radio:
       wait-while-busy_
       status := get-status_
       if status == 0 or status == 0xff: throw "SX126X_NOT_FOUND"
-      if tcxo-voltage > 0: configure-tcxo_ tcxo-voltage
-      write-command_ SET-STANDBY_ #[STANDBY-RC_]
-      write-command_ SET-REGULATOR-MODE_ #[0x01]
-      write-command_ CALIBRATE_ #[0x7f]
-      if dio2-rf-switch:
-        write-command_ SET-DIO2-AS-RF-SWITCH-CTRL_ #[0x01]
-      write-command_ SET-PACKET-TYPE_ #[PACKET-TYPE-LORA_]
-      write-command_ SET-BUFFER-BASE-ADDRESS_ #[0x00, 0x00]
-      write-command_ SET-RX-TX-FALLBACK-MODE_ #[FALLBACK-STANDBY-RC_]
-      clamp := read-register-byte_ REG-TX-CLAMP-CONFIG_
-      write-register-byte_ REG-TX-CLAMP-CONFIG_ (clamp | 0x1e)
-      write-register-byte_ REG-OCP-CONFIG_ 0x38
+      initialize_
       configure configuration_
       succeeded = true
     finally:
@@ -127,22 +121,27 @@ class Sx1262 implements radio.Radio:
       throw "SX126X_INVALID_TX_POWER"
     mutex_.do:
       ensure-open_
-      write-command_ SET-STANDBY_ #[STANDBY-RC_]
-      calibrate-image_ configuration.frequency
-      set-frequency_ configuration.frequency
-      set-modulation-parameters_ configuration
-      set-packet-parameters_ configuration radio.MAX-PAYLOAD-SIZE
-      set-sync-word_ configuration.sync-word
-      set-tx-power_ configuration.tx-power
-      clear-irq_ IRQ-ALL_
+      if asleep_: wake-up_
+      apply-configuration_ configuration
+      asleep_ = false
       configuration_ = configuration
+
+  apply-configuration_ configuration/radio.Configuration -> none:
+    write-command_ SET-STANDBY_ #[STANDBY-RC_]
+    calibrate-image_ configuration.frequency
+    set-frequency_ configuration.frequency
+    set-modulation-parameters_ configuration
+    set-packet-parameters_ configuration radio.MAX-PAYLOAD-SIZE
+    set-sync-word_ configuration.sync-word
+    set-tx-power_ configuration.tx-power
+    clear-irq_ IRQ-ALL_
 
   /** See $radio.Radio.transmit. */
   transmit payload/io.Data -> none:
     if payload.byte-size > radio.MAX-PAYLOAD-SIZE:
       throw "LORA_PAYLOAD_TOO_LARGE"
     mutex_.do:
-      ensure-open_
+      ensure-awake_
       write-command_ SET-STANDBY_ #[STANDBY-RC_]
       set-packet-parameters_ configuration_ payload.byte-size
       write-buffer_ 0 payload
@@ -161,7 +160,7 @@ class Sx1262 implements radio.Radio:
   /** See $radio.Radio.receive. */
   receive --header-timeout-ms/int?=null -> radio.Packet?:
     return mutex_.do:
-      ensure-open_
+      ensure-awake_
       write-command_ SET-STANDBY_ #[STANDBY-RC_]
       set-packet-parameters_ configuration_ radio.MAX-PAYLOAD-SIZE
       irq-mask := IRQ-RX-DONE_
@@ -199,14 +198,19 @@ class Sx1262 implements radio.Radio:
   /** See $radio.Radio.standby. */
   standby -> none:
     mutex_.do:
-      ensure-open_
+      ensure-awake_
       write-command_ SET-STANDBY_ #[STANDBY-RC_]
 
   /** See $radio.Radio.sleep. */
   sleep -> none:
     mutex_.do:
       ensure-open_
+      if asleep_: return
       write-command_ SET-SLEEP_ #[0x00] --wait=false
+      asleep_ = true
+      // The radio needs about 500us to switch off, and must not be selected
+      // during that time.  See section 13.1.1 of the data sheet.
+      sleep-ms_ 2
 
   /** See $radio.Radio.close. */
   close -> none:
@@ -214,7 +218,7 @@ class Sx1262 implements radio.Radio:
     mutex_.do:
       if closed_: return
       try:
-        write-command_ SET-SLEEP_ #[0x00] --wait=false
+        if not asleep_: write-command_ SET-SLEEP_ #[0x00] --wait=false
       finally:
         closed_ = true
         close-pins_
@@ -238,6 +242,42 @@ class Sx1262 implements radio.Radio:
 
   ensure-open_ -> none:
     if closed_: throw "LORA_CLOSED"
+
+  /// Makes sure that the radio is open, awake, and configured.
+  ensure-awake_ -> none:
+    ensure-open_
+    if not asleep_: return
+    wake-up_
+    apply-configuration_ configuration_
+    asleep_ = false
+
+  /**
+  Wakes the radio up.
+  The radio forgets its configuration while it sleeps, so it must be configured
+    after this call.
+  */
+  wake-up_ -> none:
+    // The busy pin is high while the radio sleeps, and goes low after the
+    // selection of the chip has woken it up.
+    get-status_
+    wait-while-busy_
+    initialize_
+
+  /// Sets everything that isn't part of a $radio.Configuration.
+  initialize_ -> none:
+    if tcxo-voltage_ > 0: configure-tcxo_ tcxo-voltage_
+    write-command_ SET-STANDBY_ #[STANDBY-RC_]
+    write-command_ SET-REGULATOR-MODE_ #[0x01]
+    write-command_ CALIBRATE_ #[0x7f]
+    calibrated-band_ = -1
+    if dio2-rf-switch_:
+      write-command_ SET-DIO2-AS-RF-SWITCH-CTRL_ #[0x01]
+    write-command_ SET-PACKET-TYPE_ #[PACKET-TYPE-LORA_]
+    write-command_ SET-BUFFER-BASE-ADDRESS_ #[0x00, 0x00]
+    write-command_ SET-RX-TX-FALLBACK-MODE_ #[FALLBACK-STANDBY-RC_]
+    clamp := read-register-byte_ REG-TX-CLAMP-CONFIG_
+    write-register-byte_ REG-TX-CLAMP-CONFIG_ (clamp | 0x1e)
+    write-register-byte_ REG-OCP-CONFIG_ 0x38
 
   get-status_ -> int:
     data := #[GET-STATUS_, 0x00]
