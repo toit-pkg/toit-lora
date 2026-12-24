@@ -35,7 +35,8 @@ class FlashStateStore implements provider.StateStore:
   load-session -> device.Session?:
     encoded := bucket_.get session-key_
     if not encoded: return null
-    if encoded is not List or encoded.size != 5:
+    // Older versions only stored the first 5 entries.
+    if encoded is not List or (encoded.size != 5 and encoded.size != 9):
       throw "LORAWAN_CORRUPT_PERSISTENT_STATE"
     if encoded[0] is not int or
         encoded[1] is not ByteArray or
@@ -43,12 +44,23 @@ class FlashStateStore implements provider.StateStore:
         encoded[3] is not int or
         encoded[4] is not int:
       throw "LORAWAN_CORRUPT_PERSISTENT_STATE"
+    has-parameters := encoded.size == 9
+    if has-parameters:
+      if (encoded[5] and encoded[5] is not int) or
+          (encoded[6] and encoded[6] is not int) or
+          (encoded[7] and encoded[7] is not int) or
+          encoded[8] is not bool:
+        throw "LORAWAN_CORRUPT_PERSISTENT_STATE"
     return device.Session
         --device-address=encoded[0]
         --network-session-key=encoded[1]
         --application-session-key=encoded[2]
         --uplink-counter=encoded[3]
         --downlink-counter=encoded[4]
+        --rx1-offset=(has-parameters ? encoded[5] : null)
+        --rx2-data-rate=(has-parameters ? encoded[6] : null)
+        --receive-delay-ms=(has-parameters ? encoded[7] : null)
+        --acknowledge-downlink=(has-parameters ? encoded[8] : false)
 
   /** See $provider.StateStore.reserve-device-nonce. */
   reserve-device-nonce -> int:
@@ -69,6 +81,10 @@ class FlashStateStore implements provider.StateStore:
       session.application-session-key,
       session.uplink-counter,
       session.downlink-counter,
+      session.rx1-offset,
+      session.rx2-data-rate,
+      session.receive-delay-ms,
+      session.acknowledge-downlink,
     ]
 
   /** Closes the backing storage bucket. */

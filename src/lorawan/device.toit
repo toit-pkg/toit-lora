@@ -18,12 +18,27 @@ class Session:
   uplink-counter/int := ?
   downlink-counter/int := ?
 
+  /**
+  The receive parameters that the network has chosen when the device joined.
+  Null, if they aren't known.
+  */
+  rx1-offset/int?
+  rx2-data-rate/int?
+  receive-delay-ms/int?
+
+  /** Whether the next uplink must acknowledge a confirmed downlink. */
+  acknowledge-downlink/bool := ?
+
   constructor
       --.device-address/int
       --.network-session-key/ByteArray
       --.application-session-key/ByteArray
       --.uplink-counter/int=0
-      --.downlink-counter/int=0:
+      --.downlink-counter/int=0
+      --.rx1-offset/int?=null
+      --.rx2-data-rate/int?=null
+      --.receive-delay-ms/int?=null
+      --.acknowledge-downlink/bool=false:
 
 /**
 Blocking LoRaWAN 1.0.x Class A end device.
@@ -34,7 +49,7 @@ The class implements ABP uplinks and OTAA joins with RX1 and RX2 windows. The
 class ClassA:
   radio_/lora.Radio
   region_/region.Region
-  session/Session? := null
+  session_/Session? := null
   data-rate/int
   tx-power/int
   rx1-offset/int := ?
@@ -45,7 +60,7 @@ class ClassA:
   constructor
       --radio/lora.Radio
       --region/region.Region
-      --.session/Session?=null
+      --session/Session?=null
       --.data-rate/int=0
       --.tx-power/int=14
       --.rx1-offset/int=0
@@ -54,6 +69,22 @@ class ClassA:
       --.receive-window-ms/int=1_000:
     radio_ = radio
     region_ = region
+    if session: this.session = session
+
+  /** The current session, or null if the device isn't activated. */
+  session -> Session?: return session_
+
+  /**
+  Sets the current session.
+  If the session contains receive parameters, then they replace the ones of this
+    device.
+  */
+  session= value/Session? -> none:
+    session_ = value
+    if not value: return
+    if value.rx1-offset: rx1-offset = value.rx1-offset
+    if value.rx2-data-rate: rx2-data-rate = value.rx2-data-rate
+    if value.receive-delay-ms: receive-delay-ms = value.receive-delay-ms
 
   /**
   Sends one Class A uplink and returns a valid downlink received in RX1 or RX2.
@@ -97,10 +128,20 @@ class ClassA:
         --port=port
         --confirmed=confirmed
         --adr=adr
+        --acknowledgement=session.acknowledge-downlink
+    acknowledges := session.acknowledge-downlink
     session.uplink-counter++
-    on-counter-reserved.call
-    configure_ uplink
-    radio_.transmit frame
+    // Cleared before the session is saved.  Otherwise a device that is opened
+    // again would acknowledge downlinks that it never received.
+    session.acknowledge-downlink = false
+    is-transmitted := false
+    try:
+      on-counter-reserved.call
+      configure_ uplink
+      radio_.transmit frame
+      is-transmitted = true
+    finally:
+      if acknowledges and not is-transmitted: session.acknowledge-downlink = true
     transmitted-at := Time.monotonic-us
     return receive-data-windows_ uplink transmitted-at
 
@@ -125,53 +166,72 @@ class ClassA:
     configure_ uplink
     radio_.transmit request
     transmitted-at := Time.monotonic-us
-    response := receive-raw-windows_
-        uplink
-        transmitted-at
-        JOIN-ACCEPT-DELAY-MS
-    if not response: return null
-    accepted := frames.parse-join-accept response
-        --application-key=application-key
-        --device-nonce=device-nonce
-    rx1-offset = accepted.rx1-offset
-    rx2-data-rate = accepted.rx2-data-rate
-    receive-delay-ms = accepted.receive-delay-seconds * 1_000
+    accepted/frames.JoinAccept? := receive-windows_ uplink transmitted-at JOIN-ACCEPT-DELAY-MS: | frame/ByteArray |
+      frames.parse-join-accept frame
+          --application-key=application-key
+          --device-nonce=device-nonce
+    if not accepted: return null
     session = Session
         --device-address=accepted.device-address
         --network-session-key=accepted.network-session-key
         --application-session-key=accepted.application-session-key
+        --rx1-offset=accepted.rx1-offset
+        --rx2-data-rate=accepted.rx2-data-rate
+        --receive-delay-ms=accepted.receive-delay-seconds * 1_000
     return session
 
   receive-data-windows_ -> frames.Downlink?
       uplink/region.RadioParameters
       transmitted-at/int:
-    frame := receive-raw-windows_ uplink transmitted-at receive-delay-ms
-    if not frame: return null
-    counter := reconstruct-counter_ session.downlink-counter frame
-    downlink := frames.parse-downlink frame
+    downlink/frames.Downlink? := receive-windows_ uplink transmitted-at receive-delay-ms: | frame/ByteArray |
+      if is-last-downlink_ frame:
+        // The network didn't get the acknowledgement.  Acknowledge the downlink
+        // again, but don't return it a second time.
+        repeated := parse-downlink_ frame --counter=(session.downlink-counter - 1)
+        if repeated.confirmed: session.acknowledge-downlink = true
+        null
+      else:
+        parse-downlink_ frame
+            --counter=(reconstruct-counter_ session.downlink-counter frame)
+    if not downlink: return null
+    session.downlink-counter = downlink.frame-counter + 1
+    if downlink.confirmed: session.acknowledge-downlink = true
+    return downlink
+
+  parse-downlink_ frame/ByteArray --counter/int -> frames.Downlink:
+    return frames.parse-downlink frame
         --network-session-key=session.network-session-key
         --application-session-key=session.application-session-key
         --device-address=session.device-address
         --frame-counter=counter
-    session.downlink-counter = counter + 1
-    return downlink
 
-  receive-raw-windows_ -> ByteArray?
+  /// Whether the $frame has the counter of the last downlink.
+  is-last-downlink_ frame/ByteArray -> bool:
+    if session.downlink-counter == 0 or frame.size < 8: return false
+    return (frame[6] | (frame[7] << 8)) == (session.downlink-counter - 1) & 0xffff
+
+  /**
+  Listens in both receive windows.
+  Calls $parse with the received frame, and returns its result. If the frame isn't
+    valid or is for another device, then the second window is used as well.
+  */
+  receive-windows_ -> any
       uplink/region.RadioParameters
       transmitted-at/int
-      delay-ms/int:
+      delay-ms/int
+      [parse]:
     first := region_.rx1
         --uplink-channel=uplink.channel
         --data-rate=data-rate
         --offset=rx1-offset
     configure_ first --receive
     wait-until_ transmitted-at + delay-ms * 1_000
-    frame := receive-window_
-    if frame: return frame
+    result := receive-window_ parse
+    if result: return result
     second := region_.rx2 --data-rate=rx2-data-rate
     configure_ second --receive
     wait-until_ transmitted-at + (delay-ms + 1_000) * 1_000
-    return receive-window_
+    return receive-window_ parse
 
   configure_ -> none
       parameters/region.RadioParameters
@@ -188,9 +248,13 @@ class ClassA:
         --tx-power=tx-power
     radio_.configure configuration
 
-  receive-window_ -> ByteArray?:
+  receive-window_ [parse] -> any:
     packet := radio_.receive --header-timeout-ms=receive-window-ms
-    return packet and packet.payload
+    if not packet: return null
+    // Other devices use the same channels, so anything can arrive here.
+    catch --unwind=(: it is not string or not it.starts-with "LORAWAN_"):
+      return parse.call packet.payload
+    return null
 
   static reconstruct-counter_ -> int
       expected/int
