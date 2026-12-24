@@ -109,7 +109,7 @@ class Sx127x implements radio.Radio:
       write-register_ REG-MODEM-CONFIG-2_ modem-config-2
       write-register-16_ REG-PREAMBLE-MSB_ configuration.preamble-length
       write-register_ REG-SYNC-WORD_ configuration.sync-word
-      write-register_ REG-INVERT-IQ_ (configuration.invert-iq ? 0x67 : 0x27)
+      write-register_ REG-INVERT-IQ_ (configuration.invert-iq ? 0x66 : 0x27)
       write-register_ REG-INVERT-IQ-2_ (configuration.invert-iq ? 0x19 : 0x1d)
       write-register_ 0x24 0x00
       set-low-data-rate-optimize_
@@ -133,6 +133,7 @@ class Sx127x implements radio.Radio:
       set-mode_ MODE-TX_
       try:
         wait-for-irq_ IRQ-TX-DONE_
+            --timeout-ms=(radio.transmit-timeout-ms_ configuration_)
       finally:
         write-register_ REG-IRQ-FLAGS_ 0xff
         set-mode_ MODE-STANDBY_
@@ -144,8 +145,9 @@ class Sx127x implements radio.Radio:
       write-register_ REG-DIO-MAPPING-1_ 0x00
       write-register_ REG-IRQ-FLAGS_ 0xff
       set-mode_ MODE-RX-CONTINUOUS_
-      deadline := header-timeout-ms and
+      header-deadline := header-timeout-ms and
           (Time.monotonic-us + header-timeout-ms * 1_000)
+      deadline := header-deadline
       try:
         while true:
           irq := read-register_ REG-IRQ-FLAGS_
@@ -156,6 +158,8 @@ class Sx127x implements radio.Radio:
           if (irq & IRQ-RX-DONE_) != 0:
             write-register_ REG-IRQ-FLAGS_ irq
             if (irq & IRQ-PAYLOAD-CRC-ERROR_) != 0:
+              // Wait for the next header.
+              deadline = header-deadline
               continue
             size := read-register_ REG-RX-NB-BYTES_
             address := read-register_ REG-FIFO-RX-CURRENT-ADDR_
@@ -167,7 +171,10 @@ class Sx127x implements radio.Radio:
             rssi := rssi-offset + (read-register_ REG-PKT-RSSI-VALUE_).to-float
             if snr < 0: rssi += snr
             return radio.Packet payload rssi snr
-          if deadline and Time.monotonic-us >= deadline: return null
+          if deadline and Time.monotonic-us >= deadline:
+            if deadline == header-deadline: return null
+            // The rest of the packet didn't arrive.  Wait for the next header.
+            deadline = header-deadline
           sleep-ms_ 1
       finally:
         set-mode_ MODE-STANDBY_
@@ -257,10 +264,19 @@ class Sx127x implements radio.Radio:
         : (milliamps + 30) / 10
     write-register_ REG-OCP_ (0x20 | (trim & 0x1f))
 
-  wait-for-irq_ mask/int -> none:
+  wait-for-irq_ mask/int --timeout-ms/int -> none:
+    deadline := Time.monotonic-us + timeout-ms * 1_000
     while ((read-register_ REG-IRQ-FLAGS_) & mask) == 0:
+      remaining := deadline - Time.monotonic-us
+      if remaining <= 0: throw "LORA_TX_TIMEOUT"
       if dio0_:
-        dio0_.wait-for 1
+        caller-deadline := Task.current.deadline
+        catch
+          --unwind=:
+            it != DEADLINE-EXCEEDED-ERROR or
+                (caller-deadline and caller-deadline <= deadline)
+          :
+            with-timeout --us=remaining: dio0_.wait-for 1
       else:
         sleep-ms_ 1
 

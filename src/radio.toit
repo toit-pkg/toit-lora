@@ -134,3 +134,11 @@ maximum-packet-airtime-us_ configuration/Configuration -> int:
   quarter-symbols :=
       4 * configuration.preamble-length + 17 + 4 * payload-symbols
   return (quarter-symbols * symbol-us + 3) / 4
+
+/**
+The time after which a transmission must be finished.
+A longer time means that the radio doesn't work, for example because it lost its
+  power.
+*/
+transmit-timeout-ms_ configuration/Configuration -> int:
+  return (maximum-packet-airtime-us_ configuration) / 1_000 + 1_000

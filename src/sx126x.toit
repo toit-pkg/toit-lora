@@ -16,7 +16,6 @@ The caller owns the SPI device. The driver owns its GPIO pins and releases them
   when closed.
 */
 class Sx1262 implements radio.Radio:
-  static TX-TIMEOUT-MS_ ::= 15_000
   static BUSY-TIMEOUT-MS_ ::= 1_000
 
   static SET-SLEEP_ ::= 0x84
@@ -59,7 +58,9 @@ class Sx1262 implements radio.Radio:
   static IRQ-TIMEOUT_ ::= 1 << 9
   static IRQ-ALL_ ::= 0x03ff
 
+  static REG-IQ-POLARITY_ ::= 0x0736
   static REG-LORA-SYNC-WORD-MSB_ ::= 0x0740
+  static REG-TX-MODULATION_ ::= 0x0889
   static REG-TX-CLAMP-CONFIG_ ::= 0x08d8
   static REG-OCP-CONFIG_ ::= 0x08e7
 
@@ -149,10 +150,13 @@ class Sx1262 implements radio.Radio:
       irq-mask := IRQ-TX-DONE_ | IRQ-TIMEOUT_
       set-irq-mapping_ irq-mask irq-mask
       clear-irq_ IRQ-ALL_
-      timeout := timeout-units_ TX-TIMEOUT-MS_
-      write-command_ SET-TX_ (uint24_ timeout)
+      timeout-ms := radio.transmit-timeout-ms_ configuration_
+      write-command_ SET-TX_ (uint24_ (timeout-units_ timeout-ms))
+      // The radio has its own timeout.  This one is for a radio that doesn't
+      // respond anymore.
+      deadline := Time.monotonic-us + (timeout-ms + 1_000) * 1_000
       try:
-        irq := wait-for-irq_ irq-mask
+        irq := wait-for-irq_ irq-mask --deadline-us=deadline
         if (irq & IRQ-TX-DONE_) == 0: throw "LORA_TX_TIMEOUT"
       finally:
         clear-irq_ IRQ-ALL_
@@ -172,14 +176,20 @@ class Sx1262 implements radio.Radio:
       set-irq-mapping_ irq-mask irq-mask
       clear-irq_ IRQ-ALL_
       write-command_ SET-RX_ (uint24_ 0xffffff)
-      deadline := header-timeout-ms and
+      header-deadline := header-timeout-ms and
           (Time.monotonic-us + header-timeout-ms * 1_000)
+      deadline := header-deadline
       try:
         while true:
           irq := wait-for-irq_ irq-mask --deadline-us=deadline
-          if (irq & IRQ-TIMEOUT_) != 0: return null
+          if (irq & IRQ-TIMEOUT_) != 0:
+            if deadline == header-deadline: return null
+            // The rest of the packet didn't arrive.  Wait for the next header.
+            deadline = header-deadline
+            continue
           if (irq & (IRQ-HEADER-ERROR_ | IRQ-CRC-ERROR_)) != 0:
             clear-irq_ irq
+            deadline = header-deadline
             continue
           if (irq & IRQ-HEADER-VALID_) != 0:
             clear-irq_ IRQ-HEADER-VALID_
@@ -270,6 +280,9 @@ class Sx1262 implements radio.Radio:
           configuration.coding-rate - 4,
           low-data-rate-optimize,
         ]
+    // Needed for the modulation quality with 500 kHz, see section 15.1 of the
+    // data sheet.
+    set-register-bit_ REG-TX-MODULATION_ 0x04 (configuration.bandwidth != 500_000)
 
   set-packet-parameters_ configuration/radio.Configuration payload-size/int -> none:
     write-command_ SET-PACKET-PARAMS_
@@ -281,6 +294,8 @@ class Sx1262 implements radio.Radio:
           configuration.crc ? 0x01 : 0x00,
           configuration.invert-iq ? 0x01 : 0x00,
         ]
+    // Without this, longer packets get lost, see section 15.4 of the data sheet.
+    set-register-bit_ REG-IQ-POLARITY_ 0x04 (not configuration.invert-iq)
 
   set-sync-word_ sync-word/int -> none:
     first := (sync-word & 0xf0) | 0x04
@@ -384,6 +399,11 @@ class Sx1262 implements radio.Radio:
 
   write-register-byte_ address/int value/int -> none:
     write-register_ address #[value & 0xff]
+
+  set-register-bit_ address/int mask/int value/bool -> none:
+    old := read-register-byte_ address
+    new := value ? (old | mask) : (old & ~mask)
+    if new != old: write-register-byte_ address new
 
   read-register_ address/int size/int -> ByteArray:
     return read-command_ READ-REGISTER_
